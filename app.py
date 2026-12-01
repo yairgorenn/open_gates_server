@@ -1,5 +1,7 @@
 from flask import Flask, request, jsonify
 import os, time, json
+import logging
+from urllib.parse import urlsplit
 from datetime import datetime
 import redis
 import requests
@@ -7,12 +9,24 @@ import uuid
 from zoneinfo import ZoneInfo
 
 app = Flask(__name__)
+app.logger.setLevel(logging.INFO)
 
 # =========================
 # ENV
 # =========================
 DEVICE_SECRET = os.getenv("DEVICE_SECRET")
 REDIS_URL = os.getenv("REDIS_URL")
+WAKE_MODE = os.getenv("WAKE_MODE", "polling").strip().lower()
+WEBHOOK_URL = os.getenv("WEBHOOK_URL", "").strip()
+
+if WAKE_MODE not in ("webhook", "polling"):
+    raise ValueError("WAKE_MODE must be webhook or polling")
+if WAKE_MODE == "webhook":
+    parsed = urlsplit(WEBHOOK_URL)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError("WEBHOOK_URL must be a valid HTTPS URL in webhook mode")
+
+app.logger.info("OpenGate wake mode: %s", WAKE_MODE)
 
 USERS_JSON = os.getenv("USERS_JSON")
 if not USERS_JSON:
@@ -67,6 +81,29 @@ def gate_is_open_now(name):
             return True
 
     return False
+
+
+def wake_phone():
+    """Notify MacroDroid that a task exists; never send gate data."""
+    if WAKE_MODE == "polling":
+        return
+
+    try:
+        response = requests.get(
+            WEBHOOK_URL,
+            timeout=(1, 2),
+            allow_redirects=False
+        )
+        if 200 <= response.status_code < 300:
+            app.logger.info("Webhook accepted (HTTP %s)", response.status_code)
+        else:
+            app.logger.warning("Webhook rejected (HTTP %s); task remains pending",
+                               response.status_code)
+    except requests.RequestException as exc:
+        # Do not log the URL: it contains the MacroDroid webhook secret.
+        # Delivery may have occurred even if the HTTP response was lost.
+        app.logger.warning("Webhook request failed (%s); task remains pending",
+                           type(exc).__name__)
 
 
 def send_pushbullet(title, body):
@@ -214,13 +251,16 @@ def open_gate():
     # Store audit log after the task was created successfully.
     log_gate_open(user, token, gate_name)
 
+    # Wake only after the task is stored and available to the phone.
+    wake_phone()
+
     return jsonify({"status": "task_created"}), 200
 
 
 @app.route("/phone_task", methods=["GET"])
 def phone_task():
     """
-    Polled by the phone every few seconds.
+    Called by the phone after a webhook or during polling mode.
     Returns an open task if available, otherwise 'none'.
     """
     secret = request.args.get("device_secret")
